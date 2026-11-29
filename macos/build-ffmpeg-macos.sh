@@ -65,13 +65,25 @@ mkdir -p "${BUILD_ROOT}" "${OUTPUT_DIR}" "${DEPS_PREFIX}"
 cd "${BUILD_ROOT}"
 
 # fetch <manifest path, e.g. m.source> <file name>: download and check against the recorded SHA-256.
+# Tries the private R2 mirror first (same bucket Windows' fetch-ffmpeg.mjs reads, ADR-0012 amendment
+# 2026-11-02+): set R2_ACCOUNT_ID/R2_ACCESS_KEY_ID/R2_SECRET_ACCESS_KEY and give the manifest entry an
+# "r2" field to use it. Falls back to the entry's public "url" when there is no r2 field, no R2
+# credentials, or the entry has not been mirrored yet - this is an availability improvement, not a new
+# trust boundary; the checksum below is verified identically either way.
 fetch() {
   local key="$1" file="$2"
-  local url expected actual
+  local dotpath url expected actual r2_url
+  dotpath="${key#m.}"
   url="$(manifest "${key}.url")"
   expected="$(manifest "${key}.sha256")"
-  echo "--> Downloading ${url}"
-  curl -fsSL "${url}" -o "${file}"
+  r2_url="$(npx tsx "${SCRIPT_DIR}/resolve-r2-source-url.mts" "${CHECKSUMS}" "${dotpath}" 2>/dev/null || true)"
+  if [ -n "${r2_url}" ]; then
+    echo "--> Downloading ${dotpath} from the private R2 mirror"
+    curl -fsSL "${r2_url}" -o "${file}"
+  else
+    echo "--> Downloading ${url}"
+    curl -fsSL "${url}" -o "${file}"
+  fi
   actual="$(shasum -a 256 "${file}" | awk '{print $1}')"
   if [ "${UPDATE_CHECKSUMS:-}" = "1" ]; then
     node -e "const fs=require('fs');const p='${CHECKSUMS}';const m=require(p);${key}.sha256='${actual}';fs.writeFileSync(p,JSON.stringify(m,null,2)+'\n')"
@@ -97,10 +109,43 @@ unpack() {
   echo "${BUILD_ROOT}/${file%.tar.*}"
 }
 
+# Under `arch -x86_64` the (arm64) Homebrew meson still reports an arm64 host CPU, so libass enables its
+# aarch64 assembly and the Intel build fails. A native file cannot change the host CPU (meson only reads
+# [host_machine] from a cross file), so for x86_64 every meson dependency gets an x86_64 cross file. The
+# binaries run under Rosetta (needs_exe_wrapper = false). Assembly stays on: libass builds its x86 asm with nasm.
+MESON_CROSS_FILE="${BUILD_ROOT}/meson-x86_64-cross.ini"
+MESON_ARCH_ARGS=()
+if [ "${HOST_ARCH}" = "x86_64" ]; then
+  cat > "${MESON_CROSS_FILE}" <<EOF
+[binaries]
+c = ['clang', '-arch', 'x86_64']
+cpp = ['clang++', '-arch', 'x86_64']
+ar = 'ar'
+strip = 'strip'
+pkg-config = '$(command -v pkg-config)'
+
+[built-in options]
+c_args = ['-O2', '-mmacosx-version-min=${MIN_MACOS}']
+cpp_args = ['-O2', '-mmacosx-version-min=${MIN_MACOS}']
+c_link_args = ['-mmacosx-version-min=${MIN_MACOS}']
+cpp_link_args = ['-mmacosx-version-min=${MIN_MACOS}']
+
+[properties]
+needs_exe_wrapper = false
+
+[host_machine]
+system = 'darwin'
+cpu_family = 'x86_64'
+cpu = 'x86_64'
+endian = 'little'
+EOF
+  MESON_ARCH_ARGS=(--cross-file "${MESON_CROSS_FILE}")
+fi
+
 meson_static() {
   local src="$1"; shift
   meson setup "${src}/build" "${src}" --prefix="${DEPS_PREFIX}" --libdir=lib --buildtype=release \
-    --default-library=static -Db_ndebug=true "$@" >/dev/null
+    --default-library=static -Db_ndebug=true ${MESON_ARCH_ARGS[@]+"${MESON_ARCH_ARGS[@]}"} "$@" >/dev/null
   ninja -C "${src}/build" -j"${JOBS}" >/dev/null
   ninja -C "${src}/build" install >/dev/null
 }
